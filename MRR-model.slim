@@ -1,0 +1,321 @@
+// DEFINE CONSTANTS FOR THE SIMULATION
+species all initialize() {
+	initializeSLiMModelType("nonWF");
+	
+	// Population parameters
+	defineConstant("ARENA_LENGTH", 1.0); // region is a rectangle with this length
+	defineConstant("ARENA_WIDTH", 1.0); // region is a rectangle with this width
+	defineConstant("POPULATION_SIZE", 10000); // total population size
+	defineConstant("DAILY_SURVIVAL_RATE", 0.99);
+	
+	// Dispersal kernel parameters
+	defineConstant("GAUSSIAN_DISPERSAL", 1); // set to 0 for logNormal dispersal
+	defineConstant("AVG_DISPERSAL_PER_DAY", 0.01); // scale to arena dimensions
+	defineConstant("LN_SDLOG", 5); // tail heaviness for logNormal dispersal kernel 
+	
+	// Release parameters
+	defineConstant("NUM_RELEASED", 500); // number of released marked mosquitoes
+	defineConstant("RELEASE_X", ARENA_WIDTH/2); // release coordinate
+	defineConstant("RELEASE_Y", ARENA_LENGTH/2); // release coordinate
+	
+	// Trap and monitoring parameters
+	defineConstant("SAMPLING_DAYS", c(1,2,3,4,5,6,7,8,9,10)); // after the release
+	defineConstant("TRAP_LAYOUT", "UNIFORM_RINGS"); // must be LINEAR, UNIFORM_RINGS, LOGARITHMIC, or DECAY
+	defineConstant("NUM_TRAPS", 16);
+	defineConstant("MIN_TRAP_DISTANCE", 0.01);
+	defineConstant("MAX_TRAP_DISTANCE", 0.3);
+	defineConstant("NUM_RINGS", 4); // only used for UNIFORM_RINGS
+	defineConstant("DECAY_COUNTS", c(10, 8, 5, 1)); // only used for DECAY, NUM_TRAPS is sum of this and NUM_RINGS is length of this
+	defineConstant("TRAP_ATTRACTION_RADIUS", 0.01); // can attract mosquitoes from this distance away
+	defineConstant("P_CAUGHT_BY_TRAP", 1.0); // given you're in attraction radius, what is prob you are caught by trap?
+	
+	// csv output - unique name for each run of model
+	defineConstant("CSV_NAME", paste0(getwd(), "/recaptures_seed", getSeed(),".csv"));
+	catn("CSV_NAME:: " + CSV_NAME);
+	catn();
+	
+	columns = c("recapture_day", "trap_index", "trap_distance", "trap_x", "trap_y", "num_marked_recaptures", "num_unmarked_recaptures");
+	
+	file_start = paste(columns, sep = ",");
+	writeFile(CSV_NAME, file_start, append = F); // Create the csv file with this header
+
+	
+	// Attraction between traps and mosquitoes
+	initializeInteractionType(1, "xy", reciprocal=T, maxDistance=TRAP_ATTRACTION_RADIUS);
+	
+	// Constants derived from other parameters
+	if (GAUSSIAN_DISPERSAL) {
+		// E[R] = sigma * sqrt(pi/2)
+		defineConstant("RAYLEIGH_SIGMA", AVG_DISPERSAL_PER_DAY / sqrt(PI / 2));
+	} else {
+		if (LN_SDLOG <= 0)
+			stop("LN_SDLOG must be > 0");
+		// E[R] = exp(meanlog + sdlog^2 / 2)
+		defineConstant("LN_MEANLOG", log(AVG_DISPERSAL_PER_DAY) - LN_SDLOG^2 / 2);
+	}
+	
+	// Prevent errors
+	if (RELEASE_X > ARENA_WIDTH | RELEASE_Y > ARENA_LENGTH)
+		stop("release coordinates must be in bounds!");
+}
+
+species mosquito initialize(){
+	initializeSpecies(avatar="🦟", color="cornflowerblue");
+	initializeSLiMOptions(dimensionality="xy");
+}
+
+species trap initialize() {
+	initializeSpecies(avatar="◼️", color="black");
+	initializeSLiMOptions(dimensionality="xy");
+}
+
+
+// FUNCTIONS
+function (float)evenSeq(numeric from, numeric to, integer length_out){
+	if (length_out == 1)
+		return asFloat(from);
+	return from + (to - from) * seqLen(length_out) / (length_out - 1);
+}
+
+
+function (object) generateTrapPositions(void) {
+	
+	if (TRAP_LAYOUT == "LINEAR"){
+		// one trap per distance step
+		distances = evenSeq(MIN_TRAP_DISTANCE, MAX_TRAP_DISTANCE, NUM_TRAPS);
+		
+		// traps are in random directions
+		angles = runif(NUM_TRAPS, 0, 2 * PI);
+	} else if (TRAP_LAYOUT == "UNIFORM_RINGS"){
+		// equal number of traps on each ring, evenly spaced around it
+		
+		if (NUM_TRAPS % NUM_RINGS != 0)
+			stop("NUM_TRAPS must be cleanly divisible by NUM_RINGS for UNIFORM_RINGS layout");
+		
+		traps_per_ring = integerDiv(NUM_TRAPS, NUM_RINGS);
+		
+		// each trap on a given ring is same distance away from center
+		distances = repEach(evenSeq(MIN_TRAP_DISTANCE, MAX_TRAP_DISTANCE, NUM_RINGS), traps_per_ring);
+		
+		// evenly spaced angles around the ring, for each ring
+		angles = rep(seqLen(traps_per_ring) * 2 * PI / traps_per_ring, NUM_RINGS);
+	
+	} else if (TRAP_LAYOUT == "LOGARITHMIC"){
+		if (MIN_TRAP_DISTANCE == 0)
+			stop("increase MIN_TRAP_DISTANCE for LOGARITHMIC layout; log of 0 is -infinity");
+		
+		// multiplicative distance spacing
+		distances = exp(evenSeq(log(MIN_TRAP_DISTANCE), log(MAX_TRAP_DISTANCE), NUM_TRAPS));
+		
+		// random directions
+		angles = runif(NUM_TRAPS, 0, 2 * PI);
+	
+	} else if (TRAP_LAYOUT == "DECAY"){
+		// rings with custom trap counts per ring
+		NRINGS = size(DECAY_COUNTS);
+		
+		// each trap on a given ring is the same distance away from the center.
+		// number of traps per ring is given by DECAY_COUNTS
+		distances = repEach(evenSeq(MIN_TRAP_DISTANCE, MAX_TRAP_DISTANCE, NRINGS), DECAY_COUNTS);
+		
+		angles = float(0);
+		for (k in DECAY_COUNTS) {
+			if (k == 1)
+				angles = c(angles, runif(1, 0, 2 * PI)); // random direction along the ring
+			else
+				angles = c(angles, seqLen(k) * 2 * PI / k); // evenly spaced along ring
+		}
+	
+	} else {
+		stop("invalid TRAP_LAYOUT. Must be one of LINEAR, UNIFORM_RINGS, LOGARITHMIC, or DECAY");
+	}
+	
+	n = size(distances);
+	j = 2 * seqLen(n);
+	x = RELEASE_X + distances * cos(angles);
+	y = RELEASE_Y + distances * sin(angles);
+	
+	outside = (x < 0) | (x > ARENA_WIDTH) | (y < 0) | (y > ARENA_LENGTH);
+	if (any(outside))
+		stop("Traps " + paste(which(outside), sep=", ") + " fall outside the arena; reduce MAX_TRAP_DISTANCE or enlarge ARENA_WIDTH and ARENA_LENGTH.");
+	
+	return Dictionary("xs", x, "ys", y, "distance", distances);
+}
+
+// RECAPTURES
+function (void)simulateRecaptures(void){
+	recapture_day = mosquito.cycle - 2; // makes the release day 0
+	mosquitoes = p1.individuals;
+	num_mosquitoes = p1.individualCount;
+	
+	traps = p2.individuals;
+	
+	mosquitoes.tagF = 0.0; // not caught yet
+	mosquitoes.tag = 0; // number of trap attractions
+	for (t in traps){
+		mosquitoes_attracted = i1.nearestNeighbors(t, num_mosquitoes, p1);
+		t.setValue("mosquitoes_attracted", mosquitoes_attracted.index);
+		mosquitoes_attracted.tag = mosquitoes_attracted.tag + 1; // this can be > 1 if mosquito is near many traps
+	}
+	
+	for (t in traps){
+		mosquitoes_attracted = mosquitoes[t.getValue("mosquitoes_attracted")];
+		mosquitoes_available = mosquitoes_attracted[mosquitoes_attracted.tagF == 0.0]; // uncaught
+		num_available = size(mosquitoes_available);
+		gets_caught = runif(num_available) < P_CAUGHT_BY_TRAP;
+		mosquitoes_caught = mosquitoes_available[gets_caught];
+		
+		// report marked and unmarked counts
+		if (size(mosquitoes_caught) > 0){
+			mosquitoes_caught.tagF = 1.0; // prevent getting caught by another trap
+			mark_status = mosquitoes_caught.getValue("marked");
+			num_marked = sum(mark_status == 1);
+			num_unmarked = sum(mark_status == 0);
+		} else {
+			num_marked = 0;
+			num_unmarked = 0;
+		}
+		line = c(recapture_day, t.index, t.tagF, t.x, t.y, num_marked, num_unmarked); 
+		file_line_str = paste(line, sep = ",");
+		writeFile(CSV_NAME, file_line_str, append = T);
+	}
+	
+	caught_and_marked = mosquitoes[mosquitoes.tagF == 1.0 & mosquitoes.getValue("marked") == 1];
+	
+	// kill the marked mosquitoes. Assume unmarked replaces itself
+	mosquito.killIndividuals(caught_and_marked);
+}
+
+// DISPERSAL, CONFIGURED FOR REPRISING BOUNDARIES
+function (void)disperseAll(void){
+	inds = p1.individuals;
+	n = size(inds);
+	origin = inds.spatialPosition; // vector of original positions
+	pos = float(2 * n); // store final positions
+	todo = seqLen(n); // individuals still needing an in-bounds draw
+	
+	while (size(todo) > 0){
+		k = size(todo);
+		// candidate displacements
+		if (GAUSSIAN_DISPERSAL) {
+			dx = rnorm(k, 0, RAYLEIGH_SIGMA);
+			dy = rnorm(k, 0, RAYLEIGH_SIGMA);
+		} else {
+			r = rlnorm(k, LN_MEANLOG, LN_SDLOG);
+			angle = runif(k, 0, 2 * PI);
+			dx = r * cos(angle);
+			dy = r * sin(angle);
+		}
+		
+		// corresponding x-pos indices for each individual
+		ix = 2 * todo;
+		
+		// corresponding y-pos indices for each individual
+		iy = ix + 1;
+		
+		// candidate new x-pos
+		newx = origin[ix] + dx;
+		
+		// candidate new y-pos
+		newy = origin[iy] + dy;
+		
+		// interleave the candidates as x1, y1, x2, y2, ... for pointInBounds()
+		cand = float(2 * k);
+		j = 2 * seqLen(k);
+		cand[j] = newx;
+		cand[j + 1] = newy;
+		
+		// check whether these candidate positions are in bounds
+		ok = p1.pointInBounds(cand);   // one logical per candidate point
+		
+		// add these new acceptable x-pos to the final vector
+		pos[ix[ok]] = newx[ok];
+		
+		// add these new acceptable y-pos to the final vector
+		pos[iy[ok]] = newy[ok];
+		
+		// individuals that still need acceptable new (x,y) positions
+		todo = todo[!ok];
+	}
+	
+	// Place each individual at their new position
+	inds.setSpatialPosition(pos);
+}
+
+ticks all 1 early(){
+
+	// Set up wild-type mosquito population
+	mosquito.addSubpop("p1", POPULATION_SIZE);
+	p1.setSpatialBounds(c(0.0, 0.0, ARENA_WIDTH, ARENA_LENGTH));
+	
+	// Wild-type population starts off randomly scattered
+	p1.individuals.x = runif(p1.individualCount, 0.0, ARENA_WIDTH);
+	p1.individuals.y = runif(p1.individualCount, 0.0, ARENA_LENGTH);
+	
+	// Let 1 represent a mark, 0 means no mark
+	p1.individuals.setValue("marked", 0);
+	
+	// Blue for wild-types, red for unmarked
+	p1.individuals.color = "cornflowerblue";
+	
+	// Set up the traps
+	trapData = generateTrapPositions();
+	trap_count = ifelse(TRAP_LAYOUT == "DECAY", sum(DECAY_COUNTS), NUM_TRAPS);
+	
+	trap.addSubpop("p2", trap_count);
+	p2.setSpatialBounds(c(0.0, 0.0, ARENA_WIDTH, ARENA_LENGTH));
+	
+	// Position traps according to layout
+	p2.individuals.x = trapData.getValue("xs");
+	p2.individuals.y = trapData.getValue("ys");
+	
+	// tagF stores distance from release point to trap
+	p2.individuals.tagF = trapData.getValue("distance"); 
+}
+
+
+ticks all 2: early(){
+	// Survival of unmarked mosquitoes does not matter so long as popsize is constant during MRR (births = deaths)
+	
+	// Only need to simulate survival of marked mosquitoes then
+	marked = p1.individuals[p1.individuals.getValue("marked") == 1];
+	n = size(marked);
+	survives = runif(n) < DAILY_SURVIVAL_RATE;
+	marked_die = marked[!survives];
+	mosquito.killIndividuals(marked_die);
+}
+
+
+ticks all 1: late(){
+	day = mosquito.cycle - 1; // make 0-based
+	
+	// Release marked mosquitoes on day 1
+	if (day == 1){
+		mosquito.addSubpop("p3", NUM_RELEASED);
+		marked = p3.individuals;
+		marked.setValue("marked",1);
+		marked.color = "red";
+		
+		// drop into population
+		p1.takeMigrants(marked);
+		
+		marked.x = RELEASE_X;
+		marked.y = RELEASE_Y;
+	}
+	
+	// MRR trapping
+	days_after_release = day - 1;
+	if (any(SAMPLING_DAYS == days_after_release)){
+		i1.evaluate(c(p1, p2)); // snapshot of mosquito and trap positions
+		simulateRecaptures();
+	}
+	
+	// Dispersal 
+	disperseAll();
+
+}
+
+// OUTPUT
+ticks all 1000 late() { 
+	community.simulationFinished(); 
+}
