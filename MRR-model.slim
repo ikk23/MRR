@@ -20,14 +20,14 @@ species all initialize() {
 	
 	// Trap and monitoring parameters
 	defineConstant("SAMPLING_DAYS", c(1,2,3,4,5,6,7,8,9,10)); // after the release
-	defineConstant("TRAP_LAYOUT", "UNIFORM_RINGS"); // must be LINEAR, UNIFORM_RINGS, LOGARITHMIC, or DECAY
-	defineConstant("NUM_TRAPS", 16);
+	defineConstant("TRAP_LAYOUT", "LOGARITHMIC"); // must be LINEAR, UNIFORM_RINGS, LOGARITHMIC, or DECAY
+	defineConstant("NUM_TRAPS", 25);
 	defineConstant("MIN_TRAP_DISTANCE", 0.01);
-	defineConstant("MAX_TRAP_DISTANCE", 0.3);
+	defineConstant("MAX_TRAP_DISTANCE", 0.2);
 	defineConstant("NUM_RINGS", 4); // only used for UNIFORM_RINGS
 	defineConstant("DECAY_COUNTS", c(10, 8, 5, 1)); // only used for DECAY, NUM_TRAPS is sum of this and NUM_RINGS is length of this
-	defineConstant("TRAP_ATTRACTION_RADIUS", 0.01); // can attract mosquitoes from this distance away
-	defineConstant("P_CAUGHT_BY_TRAP", 1.0); // given you're in attraction radius, what is prob you are caught by trap?
+	defineConstant("TRAP_ATTRACTION_RADIUS", 0.1); // can attract mosquitoes from this distance away
+	defineConstant("P_CAUGHT_BY_TRAP", 0.8); // given you're in attraction radius, what is prob you are caught by trap?
 	
 	// csv output - unique name for each run of model
 	defineConstant("CSV_NAME", paste0(getwd(), "/recaptures_seed", getSeed(),".csv"));
@@ -150,7 +150,7 @@ function (void)simulateRecaptures(void){
 	
 	traps = p2.individuals;
 	
-	mosquitoes.tagF = 0.0; // not caught yet
+	mosquitoes.tagF = 0.0; // 0.0 = hasn't picked a trap, 1.0 = picked trap but wasn't caught, 2.0 = caught by a trap
 	mosquitoes.tag = 0; // number of trap attractions
 	for (t in traps){
 		mosquitoes_attracted = i1.nearestNeighbors(t, num_mosquitoes, p1);
@@ -160,14 +160,22 @@ function (void)simulateRecaptures(void){
 	
 	for (t in traps){
 		mosquitoes_attracted = mosquitoes[t.getValue("mosquitoes_attracted")];
-		mosquitoes_available = mosquitoes_attracted[mosquitoes_attracted.tagF == 0.0]; // uncaught
-		num_available = size(mosquitoes_available);
-		gets_caught = runif(num_available) < P_CAUGHT_BY_TRAP;
-		mosquitoes_caught = mosquitoes_available[gets_caught];
+		mosquitoes_available = mosquitoes_attracted[mosquitoes_attracted.tagF == 0.0]; // not caught
+		
+		
+		// probability of going to this specific trap, if the mosquito is attracted by many
+		prob_picks_this_trap = 1.0/mosquitoes_available.tag;
+		picks_this_trap = runif(size(mosquitoes_available)) < prob_picks_this_trap;
+		mosquitoes_available.tag = mosquitoes_available.tag - 1; // one fewer trap left for them in next loop
+		mosquitoes_choosing = mosquitoes_available[picks_this_trap];
+		mosquitoes_choosing.tagF = 1.0; // committed to this trap
+		
+		gets_caught = runif(size(mosquitoes_choosing)) < P_CAUGHT_BY_TRAP;
+		mosquitoes_caught = mosquitoes_choosing[gets_caught];
 		
 		// report marked and unmarked counts
 		if (size(mosquitoes_caught) > 0){
-			mosquitoes_caught.tagF = 1.0; // prevent getting caught by another trap
+			mosquitoes_caught.tagF = 2.0; // prevent getting caught by another trap
 			mark_status = mosquitoes_caught.getValue("marked");
 			num_marked = sum(mark_status == 1);
 			num_unmarked = sum(mark_status == 0);
@@ -180,7 +188,7 @@ function (void)simulateRecaptures(void){
 		writeFile(CSV_NAME, file_line_str, append = T);
 	}
 	
-	caught_and_marked = mosquitoes[mosquitoes.tagF == 1.0 & mosquitoes.getValue("marked") == 1];
+	caught_and_marked = mosquitoes[mosquitoes.tagF == 2.0 & mosquitoes.getValue("marked") == 1];
 	
 	// kill the marked mosquitoes. Assume unmarked replaces itself
 	mosquito.killIndividuals(caught_and_marked);
@@ -316,6 +324,6 @@ ticks all 1: late(){
 }
 
 // OUTPUT
-ticks all 1000 late() { 
+ticks all 60 late() { 
 	community.simulationFinished(); 
 }
